@@ -1,0 +1,301 @@
+// ============================================================
+// SkillGap Radar AI — Prisma Schema
+// PostgreSQL database with full relational model
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Users & Auth ───────────────────────────────────────────
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  passwordHash  String
+  name          String?
+  role          UserRole  @default(USER)
+  region        Region    @default(INDIA)
+  jobRole       JobRole   @default(SOFTWARE_ENG)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  lastLoginAt   DateTime?
+
+  // Relations
+  profile       UserProfile?
+  skillSets     UserSkill[]
+  analyses      SkillAnalysis[]
+  refreshTokens RefreshToken[]
+
+  @@map("users")
+}
+
+model UserProfile {
+  id             String   @id @default(cuid())
+  userId         String   @unique
+  bio            String?
+  linkedinUrl    String?
+  githubUrl      String?
+  experienceYears Int     @default(0)
+  targetRole     String?
+  preferredStack String[]
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_profiles")
+}
+
+model RefreshToken {
+  id        String   @id @default(cuid())
+  userId    String
+  token     String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("refresh_tokens")
+}
+
+// ─── Skills ─────────────────────────────────────────────────
+
+model Skill {
+  id          String      @id @default(cuid())
+  name        String      @unique
+  slug        String      @unique
+  category    SkillCategory
+  description String?
+  tags        String[]
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  // Demand signals
+  demandSignals  DemandSignal[]
+  userSkills     UserSkill[]
+  gapScores      GapScore[]
+  analysisSkills AnalysisSkill[]
+
+  @@map("skills")
+}
+
+model UserSkill {
+  id           String          @id @default(cuid())
+  userId       String
+  skillId      String
+  proficiency  ProficiencyLevel @default(BEGINNER)
+  yearsUsed    Float           @default(0)
+  addedAt      DateTime        @default(now())
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  skill Skill @relation(fields: [skillId], references: [id])
+
+  @@unique([userId, skillId])
+  @@map("user_skills")
+}
+
+// ─── Demand Signals (multi-source data) ─────────────────────
+
+model DemandSignal {
+  id           String      @id @default(cuid())
+  skillId      String
+  source       DataSource
+  region       Region
+  value        Float       // normalized 0–100
+  rawCount     Int         // raw mention/posting count
+  periodStart  DateTime
+  periodEnd    DateTime
+  metadata     Json?       // source-specific metadata
+  createdAt    DateTime    @default(now())
+
+  skill Skill @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@index([skillId, source, region, periodStart])
+  @@map("demand_signals")
+}
+
+// ─── Gap Scores ──────────────────────────────────────────────
+
+model GapScore {
+  id              String   @id @default(cuid())
+  skillId         String
+  region          Region
+  year            Int
+  jobScore        Float    // weighted job demand score
+  researchScore   Float    // weighted research signal
+  fundingScore    Float    // weighted funding signal
+  courseScore     Float    // weighted course supply (negative)
+  compositeScore  Float    // final gap score
+  demandProjected Float    // future demand projection
+  supplyProjected Float    // future supply projection
+  growthRate      Float    // YoY growth rate %
+  confidenceLevel Float    // model confidence 0–1
+  computedAt      DateTime @default(now())
+
+  skill Skill @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@unique([skillId, region, year])
+  @@index([region, year, compositeScore])
+  @@map("gap_scores")
+}
+
+// ─── Analyses ────────────────────────────────────────────────
+
+model SkillAnalysis {
+  id             String   @id @default(cuid())
+  userId         String
+  region         Region
+  jobRole        JobRole
+  overallGapScore Float
+  scoreBreakdown Json     // { job, research, funding, courses }
+  insights       String[] // AI-generated insight texts
+  modelVersion   String   @default("1.0")
+  createdAt      DateTime @default(now())
+
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  analysisSkills AnalysisSkill[]
+
+  @@index([userId, createdAt])
+  @@map("skill_analyses")
+}
+
+model AnalysisSkill {
+  id            String   @id @default(cuid())
+  analysisId    String
+  skillId       String
+  gapScore      Float
+  demandRank    Int
+  recommendation String?
+  priority      Priority
+
+  analysis SkillAnalysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+  skill    Skill         @relation(fields: [skillId], references: [id])
+
+  @@map("analysis_skills")
+}
+
+// ─── AI Insights ─────────────────────────────────────────────
+
+model AiInsight {
+  id          String      @id @default(cuid())
+  title       String
+  body        String
+  category    InsightCategory
+  region      Region
+  stat        String?     // highlighted statistic e.g. "2M"
+  statLabel   String?
+  confidence  Float       // 0–1
+  sources     String[]    // source references
+  validUntil  DateTime    // insights expire and get regenerated
+  createdAt   DateTime    @default(now())
+
+  @@index([region, category, createdAt])
+  @@map("ai_insights")
+}
+
+// ─── Pipeline Jobs ───────────────────────────────────────────
+
+model PipelineRun {
+  id           String         @id @default(cuid())
+  type         PipelineType
+  status       PipelineStatus @default(PENDING)
+  recordsIn    Int            @default(0)
+  recordsOut   Int            @default(0)
+  errorMessage String?
+  startedAt    DateTime       @default(now())
+  completedAt  DateTime?
+  metadata     Json?
+
+  @@map("pipeline_runs")
+}
+
+// ─── Enums ───────────────────────────────────────────────────
+
+enum UserRole {
+  USER
+  ADMIN
+  ANALYST
+}
+
+enum Region {
+  INDIA
+  GLOBAL
+  US
+  EU
+  APAC
+}
+
+enum JobRole {
+  SOFTWARE_ENG
+  DATA_SCIENTIST
+  ML_ENGINEER
+  PRODUCT
+  DESIGNER
+  DEVOPS
+  STUDENT
+}
+
+enum SkillCategory {
+  AI_ML
+  DEEP_TECH
+  ENGINEERING
+  DATA
+  CLOUD
+  SECURITY
+  DESIGN
+  PRODUCT
+}
+
+enum DataSource {
+  JOB_POSTINGS
+  RESEARCH_PAPERS
+  STARTUP_FUNDING
+  COURSE_PLATFORMS
+  GITHUB_TRENDS
+  STACKOVERFLOW
+}
+
+enum ProficiencyLevel {
+  BEGINNER
+  INTERMEDIATE
+  ADVANCED
+  EXPERT
+}
+
+enum Priority {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+}
+
+enum InsightCategory {
+  DEMAND_SURGE
+  SUPPLY_DEFICIT
+  EMERGING_SKILL
+  DECLINING_SKILL
+  FUNDING_SIGNAL
+  RESEARCH_SIGNAL
+}
+
+enum PipelineType {
+  JOB_SCRAPE
+  RESEARCH_SCRAPE
+  FUNDING_SCRAPE
+  COURSE_SCRAPE
+  GAP_COMPUTE
+  INSIGHT_GENERATE
+}
+
+enum PipelineStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+}
